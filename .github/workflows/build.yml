@@ -103,10 +103,22 @@ jobs:
           foreach ($n in @('zonos3-server.exe','zonos3-cli.exe')) {
             Get-ChildItem -Path build -Recurse -Filter $n -File | Copy-Item -Destination dist
           }
-          Copy-Item -Recurse -Force studio/dist dist/studio
-          Copy-Item -Recurse -Force assets/default_voices dist/default_voices
-          Copy-Item -Recurse -Force assets/laci_heads dist/laci_heads
-          Copy-Item -Force LICENSE dist/LICENSE.txt
+          # 仓库根目录的资源，从 servers/ggml 看是 ../..（官方 workflow 也是这么拷的）
+          # 逐项守卫：缺了只警告不失败，服务本体不依赖它们
+          $rootAssets = @(
+            @{ src = "..\..\studio\dist";           dst = "dist\studio" },
+            @{ src = "..\..\assets\default_voices"; dst = "dist\default_voices" },
+            @{ src = "..\..\assets\laci_heads";     dst = "dist\laci_heads" },
+            @{ src = "..\..\LICENSE";               dst = "dist\LICENSE.txt" }
+          )
+          foreach ($pair in $rootAssets) {
+            if (Test-Path $pair.src) {
+              Copy-Item -Recurse -Force $pair.src $pair.dst
+              Write-Host ("  [OK]   " + $pair.src) -ForegroundColor Green
+            } else {
+              Write-Host ("  [WARN] 缺少 " + $pair.src + "（不影响服务本体）") -ForegroundColor Yellow
+            }
+          }
           Compress-Archive -Path dist\* -DestinationPath zonos3-windows-x64-cpu.zip -Force
           Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item zonos3-windows-x64-cpu.zip).Length / 1MB)) -ForegroundColor Green
 
