@@ -12,9 +12,7 @@ jobs:
     # 钉在 windows-2022：镜像稳定，一定带 MSVC C++ 工具链
     runs-on: windows-2022
     steps:
-      # 只拉 CPU 构建需要的两个子模块（fusealign 是语音编辑用的，跳过）
-      - name: Checkout official repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: Zyphra/ZONOS3-Mini
           fetch-depth: 1
@@ -22,83 +20,95 @@ jobs:
 
       - name: Init needed submodules
         shell: bash
-        run: |
-          git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
+        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
 
       - name: Rust toolchain (MSVC host)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      # 不硬编码生成器名：windows-latest 已切到 VS2026（生成器名是
-      # "Visual Studio 18 2026"），硬编码 17 会报 "could not find any instance"
-      - name: Detect Visual Studio generator
-        id: vsgen
+      # 不猜生成器名：把 VS 系生成器按可能性排序全部列出，
+      # Configure 阶段逐个尝试，谁先配过用谁。镜像怎么升级都不怕。
+      - name: Build & package (self-healing configure)
         shell: pwsh
+        working-directory: servers/ggml
         run: |
+          $ErrorActionPreference = "Continue"
+
+          # 候选生成器：按"最可能成功"排序
+          $candidates = @(
+            "Visual Studio 17 2022",   # windows-2022 镜像的标配
+            "Visual Studio 18 2026",   # 万一镜像已升级
+            "Visual Studio 16 2019"    # 兜底
+          )
+          # 如果 vswhere 能探到实际安装版本，把对应生成器提到最前
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) {
-            Write-Error "vswhere.exe 不存在，镜像上没有 Visual Studio"
+          if (Test-Path $vswhere) {
+            $ver = [string](& $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -property installationVersion)
+            if ($ver) {
+              $major = ([version]($ver.Split(" ")[0])).Major.ToString()
+              $yearOf = @{ "17" = "2022"; "18" = "2026"; "16" = "2019" }
+              if ($yearOf.ContainsKey($major)) {
+                $preferred = "Visual Studio $major $($yearOf[$major])"
+                $candidates = @($preferred) + ($candidates | Where-Object { $_ -ne $preferred })
+              }
+            }
+            Write-Host "检测到 VS 安装版本: $ver"
+          }
+          $candidates = @($candidates | Select-Object -Unique)
+          Write-Host ("候选生成器: " + ($candidates -join " | "))
+
+          $configured = $false
+          foreach ($g in $candidates) {
+            Write-Host ""
+            Write-Host (">>> 尝试生成器: " + $g) -ForegroundColor Cyan
+            if (Test-Path build) { Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue }
+            & cmake -B build -G $g -A x64 `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DBUILD_SHARED_LIBS=OFF `
+              -DGGML_NATIVE=OFF
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host (">>> 配置成功: " + $g) -ForegroundColor Green
+              $configured = $true
+              break
+            }
+            Write-Host ">>> 失败，换下一个" -ForegroundColor Yellow
+          }
+          if (-not $configured) {
+            Write-Host "`n[X] 所有候选生成器都失败，把上面的完整日志贴给我" -ForegroundColor Red
             exit 1
           }
-          $line = [string](& $vswhere -latest -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property catalog_productLineVersion)
-          if (-not $line) {
-            Write-Error "镜像上没有带 MSVC C++ 工具链的 VS 实例"
+
+          Write-Host ""
+          Write-Host ">>> 开始编译 (Release)" -ForegroundColor Cyan
+          & cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "[X] 编译失败，把最后的报错贴给我" -ForegroundColor Red
             exit 1
           }
-          $map = @{ "17" = "2022"; "18" = "2026" }
-          $year = $map[$line]
-          if (-not $year) {
-            Write-Error "未知的 VS 版本线: $line（需要 17 或 18）"
-            exit 1
-          }
-          $gen = "Visual Studio $line $year"
-          Write-Output "VS 产品线 $line -> 生成器: $gen"
-          "gen=$gen" >> $env:GITHUB_OUTPUT
 
-      # 必须用 VS 生成器：runner 的 PATH 里有 MinGW(C:\mingw64)，Ninja 会抓到
-      # gcc，与 Rust 的 MSVC ABI 冲突（__chkstk / ??_7type_info 未定义）
-      - name: Configure (MSVC, CPU, portable AVX2)
-        shell: pwsh
-        working-directory: servers/ggml
-        run: |
-          cmake -B build -G "${{ steps.vsgen.outputs.gen }}" -A x64 `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=OFF `
-            -DGGML_NATIVE=OFF
-
-      - name: Build
-        shell: pwsh
-        working-directory: servers/ggml
-        run: cmake --build build --config Release --parallel
-
-      - name: Smoke test (server prints usage)
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem -Path servers/ggml/build -Recurse -Filter zonos3-server.exe -File | Select-Object -First 1
-          if (-not $exe) { Write-Error "zonos3-server.exe not built"; exit 1 }
+          Write-Host ""
+          Write-Host ">>> Smoke test" -ForegroundColor Cyan
+          $exe = Get-ChildItem -Path build -Recurse -Filter zonos3-server.exe -File | Select-Object -First 1
+          if (-not $exe) { Write-Host "[X] 没编出 zonos3-server.exe" -ForegroundColor Red; exit 1 }
           $out = (& $exe.FullName 2>&1 | Out-String)
-          if ($out -notmatch 'usage') {
-            Write-Output $out
-            Write-Error "server did not print usage"
-          }
-          Write-Output "smoke OK: $($exe.FullName)"
+          if ($out -notmatch 'usage') { Write-Output $out; Write-Host "[X] server 没打印 usage" -ForegroundColor Red; exit 1 }
+          Write-Host ("smoke OK: " + $exe.FullName) -ForegroundColor Green
 
-      - name: Package
-        shell: pwsh
-        run: |
+          Write-Host ""
+          Write-Host ">>> 打包" -ForegroundColor Cyan
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           foreach ($n in @('zonos3-server.exe','zonos3-cli.exe')) {
-            Get-ChildItem -Path servers/ggml/build -Recurse -Filter $n -File |
-              Copy-Item -Destination dist
+            Get-ChildItem -Path build -Recurse -Filter $n -File | Copy-Item -Destination dist
           }
           Copy-Item -Recurse -Force studio/dist dist/studio
           Copy-Item -Recurse -Force assets/default_voices dist/default_voices
           Copy-Item -Recurse -Force assets/laci_heads dist/laci_heads
           Copy-Item -Force LICENSE dist/LICENSE.txt
           Compress-Archive -Path dist\* -DestinationPath zonos3-windows-x64-cpu.zip -Force
+          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item zonos3-windows-x64-cpu.zip).Length / 1MB)) -ForegroundColor Green
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
