@@ -122,6 +122,11 @@ jobs:
           Compress-Archive -Path dist\* -DestinationPath zonos3-windows-x64-cpu.zip -Force
           Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item zonos3-windows-x64-cpu.zip).Length / 1MB)) -ForegroundColor Green
 
+          # GH runner 会在脚本末尾追加 exit $LASTEXITCODE；smoke 步骤里 server
+          # 无参数打印 usage 后以退出码 1 退出，这个 1 会一直留到最后，
+          # 把整个步骤误判成失败。所有失败路径上面已显式 exit 1，这里归零。
+          exit 0
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
