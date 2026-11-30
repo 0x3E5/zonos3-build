@@ -9,7 +9,8 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # 钉在 windows-2022：镜像稳定，一定带 MSVC C++ 工具链
+    runs-on: windows-2022
     steps:
       # 只拉 CPU 构建需要的两个子模块（fusealign 是语音编辑用的，跳过）
       - name: Checkout official repo
@@ -29,13 +30,41 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      # 不硬编码生成器名：windows-latest 已切到 VS2026（生成器名是
+      # "Visual Studio 18 2026"），硬编码 17 会报 "could not find any instance"
+      - name: Detect Visual Studio generator
+        id: vsgen
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            Write-Error "vswhere.exe 不存在，镜像上没有 Visual Studio"
+            exit 1
+          }
+          $line = [string](& $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property catalog_productLineVersion)
+          if (-not $line) {
+            Write-Error "镜像上没有带 MSVC C++ 工具链的 VS 实例"
+            exit 1
+          }
+          $map = @{ "17" = "2022"; "18" = "2026" }
+          $year = $map[$line]
+          if (-not $year) {
+            Write-Error "未知的 VS 版本线: $line（需要 17 或 18）"
+            exit 1
+          }
+          $gen = "Visual Studio $line $year"
+          Write-Output "VS 产品线 $line -> 生成器: $gen"
+          "gen=$gen" >> $env:GITHUB_OUTPUT
+
       # 必须用 VS 生成器：runner 的 PATH 里有 MinGW(C:\mingw64)，Ninja 会抓到
       # gcc，与 Rust 的 MSVC ABI 冲突（__chkstk / ??_7type_info 未定义）
       - name: Configure (MSVC, CPU, portable AVX2)
         shell: pwsh
         working-directory: servers/ggml
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build -G "${{ steps.vsgen.outputs.gen }}" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=OFF `
             -DGGML_NATIVE=OFF
