@@ -24,14 +24,18 @@ jobs:
         run: |
           git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
 
-      - name: Rust toolchain
+      - name: Rust toolchain (MSVC host)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-      - name: Configure (CPU, portable AVX2)
+      # 必须用 VS 生成器：runner 的 PATH 里有 MinGW(C:\mingw64)，Ninja 会抓到
+      # gcc，与 Rust 的 MSVC ABI 冲突（__chkstk / ??_7type_info 未定义）
+      - name: Configure (MSVC, CPU, portable AVX2)
         shell: pwsh
         working-directory: servers/ggml
         run: |
-          cmake -B build -G Ninja `
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=OFF `
             -DGGML_NATIVE=OFF
@@ -39,7 +43,7 @@ jobs:
       - name: Build
         shell: pwsh
         working-directory: servers/ggml
-        run: cmake --build build --parallel
+        run: cmake --build build --config Release --parallel
 
       - name: Smoke test (server prints usage)
         shell: pwsh
