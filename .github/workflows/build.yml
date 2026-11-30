@@ -1,0 +1,75 @@
+# 放到你自己仓库的 .github/workflows/build.yml
+# 触发方式: Actions 页面手动 Run workflow
+# 产物: zonos3-windows-x64-cpu.zip（服务端 exe + Web UI + 预置音色）
+# 说明: 源码直接从官方仓库 checkout，你不需要 fork 任何东西
+name: Build ZONOS3-Mini for Windows (CPU)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # 只拉 CPU 构建需要的两个子模块（fusealign 是语音编辑用的，跳过）
+      - name: Checkout official repo
+        uses: actions/checkout@v4
+        with:
+          repository: Zyphra/ZONOS3-Mini
+          fetch-depth: 1
+          submodules: false
+
+      - name: Init needed submodules
+        shell: bash
+        run: |
+          git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure (CPU, portable AVX2)
+        shell: pwsh
+        working-directory: servers/ggml
+        run: |
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DGGML_NATIVE=OFF
+
+      - name: Build
+        shell: pwsh
+        working-directory: servers/ggml
+        run: cmake --build build --parallel
+
+      - name: Smoke test (server prints usage)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path servers/ggml/build -Recurse -Filter zonos3-server.exe -File | Select-Object -First 1
+          if (-not $exe) { Write-Error "zonos3-server.exe not built"; exit 1 }
+          $out = (& $exe.FullName 2>&1 | Out-String)
+          if ($out -notmatch 'usage') {
+            Write-Output $out
+            Write-Error "server did not print usage"
+          }
+          Write-Output "smoke OK: $($exe.FullName)"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          foreach ($n in @('zonos3-server.exe','zonos3-cli.exe')) {
+            Get-ChildItem -Path servers/ggml/build -Recurse -Filter $n -File |
+              Copy-Item -Destination dist
+          }
+          Copy-Item -Recurse -Force studio/dist dist/studio
+          Copy-Item -Recurse -Force assets/default_voices dist/default_voices
+          Copy-Item -Recurse -Force assets/laci_heads dist/laci_heads
+          Copy-Item -Force LICENSE dist/LICENSE.txt
+          Compress-Archive -Path dist\* -DestinationPath zonos3-windows-x64-cpu.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zonos3-windows-x64-cpu
+          path: servers/ggml/zonos3-windows-x64-cpu.zip
+          retention-days: 90
