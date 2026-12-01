@@ -9,18 +9,16 @@ on:
 
 jobs:
   # ------------------------------------------------------------------
-  # 高兼容版：manylinux_2_28 容器（glibc 2.28 + gcc-toolset-13）
-  # 覆盖 CentOS 8/9、Rocky/Alma 8/9、Debian 10+、Ubuntu 20.04+、
-  #      统信 UOS 20、麒麟 V10、openEuler
-  # 不含 CentOS 7 / Ubuntu 18.04（glibc 2.17/2.27 太老，且 GCC<11
-  # 缺 std::to_chars 浮点重载）→ 这两类用 scripts/build-linux.sh 原生编
+  # CentOS 7 / glibc 2.17 兼容版
+  # 产物: zonos3-linux-glibc217-x64.tar.gz
+  # 基线: manylinux2014 (glibc 2.17) + devtoolset-11 (GCC 11)
+  #       GCC >= 11 是 std::to_chars 浮点重载所必需的
+  # 同 legacy job: 不用 container:，改用 docker exec，避免 GH 把 Node 24
+  # 注入 manylinux2014 容器导致 action 直接挂掉
   # ------------------------------------------------------------------
-  build-linux-legacy:
+  build-linux-glibc217:
     runs-on: ubuntu-22.04
     steps:
-      # 不能在 job 上写 container: —— GH 会把 runner 的 Node 24 注入容器去跑 JS action，
-      # 而 manylinux2014（glibc 2.17）跑不了 Node 24（需 GLIBC 2.28+/GLIBCXX 3.4.21）。
-      # 所以：checkout / upload 留宿主机，编译用 docker exec 进容器。
       - uses: actions/checkout@v4
         with:
           repository: Zyphra/ZONOS3-Mini
@@ -28,26 +26,41 @@ jobs:
           submodules: false
 
       - name: Init needed submodules
-        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
-
-      - name: Start manylinux_2_28 container
         run: |
-          docker run -d --name zbuild -w /work \
+          set -e
+          # 浅克隆可能拿不到 pinned commit，失败时退回完整拉取
+          git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm || \
+          git submodule update --init --force servers/ggml/ggml third_party/zyphra-textnorm
+
+      - name: Start manylinux2014 container
+        run: |
+          docker run -d --name zbuild217 -w /work \
             -v "$GITHUB_WORKSPACE:/work" \
-            quay.io/pypa/manylinux_2_28_x86_64:latest sleep infinity
-          docker exec zbuild bash -lc '
-            sed -n 1,2p /etc/os-release
+            quay.io/pypa/manylinux2014_x86_64:latest sleep infinity
+          docker exec zbuild217 bash -lc '
+            cat /etc/centos-release 2>/dev/null || sed -n 1,2p /etc/os-release
             ldd --version | sed -n 1p
-            for t in git make gcc g++; do
-              if command -v $t >/dev/null 2>&1; then echo "  [OK] $t"; else echo "  [MISS] $t"; fi
-            done
-            ls -d /opt/rh/*toolset* 2>/dev/null || echo "  (no toolset dir)"
           '
 
-      - name: Install Rust + cmake in container
+      - name: Install GCC 11 + cmake + rust in container
         run: |
-          docker exec zbuild bash -lc '
+          docker exec zbuild217 bash -lc '
             set -e
+            if [ -f /opt/rh/devtoolset-11/enable ]; then
+              source /opt/rh/devtoolset-11/enable
+            else
+              # CentOS 7 的 SCL 源已归档到 vault
+              sed -i "s|^mirrorlist=|#mirrorlist=|; s|^#baseurl=http://mirror.centos.org/centos|baseurl=https://vault.centos.org/centos|" /etc/yum.repos.d/CentOS-*.repo
+              yum install -y yum-utils || true
+              yum-config-manager --enable extras || true
+              yum install -y centos-release-scl-rh
+              yum install -y devtoolset-11-binutils devtoolset-11-gcc devtoolset-11-gcc-c++
+              source /opt/rh/devtoolset-11/enable
+            fi
+            g++ --version | sed -n 1p
+            GXX_MAJOR=$(g++ -dumpversion | cut -d. -f1)
+            [ "$GXX_MAJOR" -ge 11 ] || { echo "[X] need GCC >= 11 (std::to_chars float)"; exit 1; }
+
             if ! command -v cmake >/dev/null 2>&1; then
               PY=$(ls -d /opt/python/cp39-cp39/bin 2>/dev/null | sed -n 1p)
               [ -n "$PY" ] || PY=$(ls -d /opt/python/cp311-cp311/bin | sed -n 1p)
@@ -55,25 +68,21 @@ jobs:
               ln -sf "$PY/cmake" /usr/local/bin/cmake
             fi
             cmake --version | sed -n 1p
+
             export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
-            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
             /root/.cargo/bin/cargo --version
           '
 
-      - name: Configure & build in container (glibc 2.28 基线)
+      - name: Configure & build (glibc 2.17 baseline)
         run: |
-          docker exec zbuild bash -lc '
+          docker exec zbuild217 bash -lc '
             set -e
+            source /opt/rh/devtoolset-11/enable
             export PATH=/root/.cargo/bin:$PATH
-            DS=$(ls -d /opt/rh/*toolset* 2>/dev/null | sort -V | tail -1) || true
-            if [ -n "$DS" ]; then source "$DS/enable"; echo "toolset: $DS"; fi
             export CC=gcc CXX=g++
-            GXX_MAJOR=$(g++ -dumpversion | cut -d. -f1)
-            echo "g++ $GXX_MAJOR"
-            if [ "$GXX_MAJOR" -lt 11 ]; then
-              echo "[X] 需要 GCC >= 11（std::to_chars 浮点重载），当前 $GXX_MAJOR"
-              exit 1
-            fi
             git --version
             cd /work/servers/ggml
             cmake -B build -DCMAKE_BUILD_TYPE=Release \
@@ -85,39 +94,49 @@ jobs:
             cmake --build build -j"$(nproc)"
           '
 
-      - name: Package in container
+      - name: Package
         run: |
-          docker exec zbuild bash -lc '
+          docker exec zbuild217 bash -lc '
             set -e
             cd /work/servers/ggml
             mkdir -p dist
             BIN=$(find build -type f -name zonos3-server -print -quit)
-            [ -n "$BIN" ] || { echo "no zonos3-server built"; exit 1; }
+            [ -n "$BIN" ] || { echo "[X] no zonos3-server built"; exit 1; }
             cp "$BIN" dist/zonos3-server
             CLI=$(find build -type f -name zonos3-cli -print -quit) || true
             [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli || true
             chmod +x dist/zonos3-server dist/zonos3-cli 2>/dev/null || true
-            echo "== 依赖的 GLIBC 版本 =="
-            objdump -T dist/zonos3-server | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3 || true
-            echo "== 依赖的库 =="
-            ldd dist/zonos3-server || true
+
+            echo "== GLIBC symbols =="
+            objdump -T dist/zonos3-server | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -5 || true
+            VER=$(objdump -T dist/zonos3-server | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1 | cut -d_ -f2)
+            [ -n "$VER" ] || VER=2.2.5
+            MAJ=${VER%%.*}; REST=${VER#*.}; MIN=${REST%%.*}
+            if [ "$MAJ" -gt 2 ] || { [ "$MAJ" -eq 2 ] && [ "$MIN" -gt 17 ]; }; then
+              echo "[X] glibc baseline $VER > 2.17, will not run on CentOS 7"
+              exit 1
+            fi
+            echo "== glibc baseline OK: $VER =="
+
             GOMP=""
-            for p in /opt/rh/*toolset*/root/usr/lib64/libgomp.so.1 /usr/lib64/libgomp.so.1; do
-              if [ -f "$p" ]; then GOMP="$p"; break; fi
+            for p in /opt/rh/devtoolset-11/root/usr/lib64/libgomp.so.1 /usr/lib64/libgomp.so.1; do
+              [ -f "$p" ] && { GOMP="$p"; break; }
             done
-            if [ -n "$GOMP" ]; then cp "$GOMP" dist/ && echo "bundled libgomp: $GOMP"; fi
+            [ -n "$GOMP" ] && { cp "$GOMP" dist/; echo "bundled libgomp: $GOMP"; }
+
             for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
               s=${pair%%:*}; d=${pair##*:}
-              if [ -e "../../$s" ]; then cp -r "../../$s" "dist/$d"; else echo "[WARN] missing $s"; fi
+              [ -e "../../$s" ] && cp -r "../../$s" "dist/$d" || echo "[WARN] missing $s"
             done
             [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
-            tar -C dist -czf zonos3-linux-glibc228-x64.tar.gz .
-            ls -lh zonos3-linux-glibc228-x64.tar.gz
+            tar -C dist -czf zonos3-linux-glibc217-x64.tar.gz .
+            ls -lh zonos3-linux-glibc217-x64.tar.gz
           '
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zonos3-linux-glibc228-x64
-          path: servers/ggml/zonos3-linux-glibc228-x64.tar.gz
+          name: zonos3-linux-glibc217-x64
+          path: servers/ggml/zonos3-linux-glibc217-x64.tar.gz
           retention-days: 90
+
