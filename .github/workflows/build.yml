@@ -2,199 +2,18 @@
 # 触发方式: Actions 页面手动 Run workflow
 # 产物: zonos3-windows-x64-cpu.zip（服务端 exe + Web UI + 预置音色）
 # 说明: 源码直接从官方仓库 checkout，你不需要 fork 任何东西
-name: Build ZONOS3-Mini for Windows (CPU)
+name: Build ZONOS3-Mini for Linux (CPU)
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
-    # 钉在 windows-2022：镜像稳定，一定带 MSVC C++ 工具链
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Zyphra/ZONOS3-Mini
-          fetch-depth: 1
-          submodules: false
-
-      - name: Init needed submodules
-        shell: bash
-        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
-
-      - name: Rust toolchain (MSVC host)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      # 不猜生成器名：把 VS 系生成器按可能性排序全部列出，
-      # Configure 阶段逐个尝试，谁先配过用谁。镜像怎么升级都不怕。
-      - name: Build & package (self-healing configure)
-        shell: pwsh
-        working-directory: servers/ggml
-        run: |
-          $ErrorActionPreference = "Continue"
-
-          # 候选生成器：按"最可能成功"排序
-          $candidates = @(
-            "Visual Studio 17 2022",   # windows-2022 镜像的标配
-            "Visual Studio 18 2026",   # 万一镜像已升级
-            "Visual Studio 16 2019"    # 兜底
-          )
-          # 如果 vswhere 能探到实际安装版本，把对应生成器提到最前
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            $ver = [string](& $vswhere -latest -products * `
-              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-              -property installationVersion)
-            if ($ver) {
-              $major = ([version]($ver.Split(" ")[0])).Major.ToString()
-              $yearOf = @{ "17" = "2022"; "18" = "2026"; "16" = "2019" }
-              if ($yearOf.ContainsKey($major)) {
-                $preferred = "Visual Studio $major $($yearOf[$major])"
-                $candidates = @($preferred) + ($candidates | Where-Object { $_ -ne $preferred })
-              }
-            }
-            Write-Host "检测到 VS 安装版本: $ver"
-          }
-          $candidates = @($candidates | Select-Object -Unique)
-          Write-Host ("候选生成器: " + ($candidates -join " | "))
-
-          $configured = $false
-          foreach ($g in $candidates) {
-            Write-Host ""
-            Write-Host (">>> 尝试生成器: " + $g) -ForegroundColor Cyan
-            if (Test-Path build) { Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue }
-            & cmake -B build -G $g -A x64 `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DBUILD_SHARED_LIBS=OFF `
-              -DGGML_NATIVE=OFF
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host (">>> 配置成功: " + $g) -ForegroundColor Green
-              $configured = $true
-              break
-            }
-            Write-Host ">>> 失败，换下一个" -ForegroundColor Yellow
-          }
-          if (-not $configured) {
-            Write-Host "`n[X] 所有候选生成器都失败，把上面的完整日志贴给我" -ForegroundColor Red
-            exit 1
-          }
-
-          Write-Host ""
-          Write-Host ">>> 开始编译 (Release)" -ForegroundColor Cyan
-          & cmake --build build --config Release --parallel
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "[X] 编译失败，把最后的报错贴给我" -ForegroundColor Red
-            exit 1
-          }
-
-          Write-Host ""
-          Write-Host ">>> Smoke test" -ForegroundColor Cyan
-          $exe = Get-ChildItem -Path build -Recurse -Filter zonos3-server.exe -File | Select-Object -First 1
-          if (-not $exe) { Write-Host "[X] 没编出 zonos3-server.exe" -ForegroundColor Red; exit 1 }
-          $out = (& $exe.FullName 2>&1 | Out-String)
-          if ($out -notmatch 'usage') { Write-Output $out; Write-Host "[X] server 没打印 usage" -ForegroundColor Red; exit 1 }
-          Write-Host ("smoke OK: " + $exe.FullName) -ForegroundColor Green
-
-          Write-Host ""
-          Write-Host ">>> 打包" -ForegroundColor Cyan
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          foreach ($n in @('zonos3-server.exe','zonos3-cli.exe')) {
-            Get-ChildItem -Path build -Recurse -Filter $n -File | Copy-Item -Destination dist
-          }
-          # 仓库根目录的资源，从 servers/ggml 看是 ../..（官方 workflow 也是这么拷的）
-          # 逐项守卫：缺了只警告不失败，服务本体不依赖它们
-          $rootAssets = @(
-            @{ src = "..\..\studio\dist";           dst = "dist\studio" },
-            @{ src = "..\..\assets\default_voices"; dst = "dist\default_voices" },
-            @{ src = "..\..\assets\laci_heads";     dst = "dist\laci_heads" },
-            @{ src = "..\..\LICENSE";               dst = "dist\LICENSE.txt" }
-          )
-          foreach ($pair in $rootAssets) {
-            if (Test-Path $pair.src) {
-              Copy-Item -Recurse -Force $pair.src $pair.dst
-              Write-Host ("  [OK]   " + $pair.src) -ForegroundColor Green
-            } else {
-              Write-Host ("  [WARN] 缺少 " + $pair.src + "（不影响服务本体）") -ForegroundColor Yellow
-            }
-          }
-          Compress-Archive -Path dist\* -DestinationPath zonos3-windows-x64-cpu.zip -Force
-          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item zonos3-windows-x64-cpu.zip).Length / 1MB)) -ForegroundColor Green
-
-          # GH runner 会在脚本末尾追加 exit $LASTEXITCODE；smoke 步骤里 server
-          # 无参数打印 usage 后以退出码 1 退出，这个 1 会一直留到最后，
-          # 把整个步骤误判成失败。所有失败路径上面已显式 exit 1，这里归零。
-          exit 0
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: zonos3-windows-x64-cpu
-          path: servers/ggml/zonos3-windows-x64-cpu.zip
-          retention-days: 90
-
   # ------------------------------------------------------------------
-  # Linux 版：与 Windows 并行编译，产出 tar.gz
-  # ------------------------------------------------------------------
-  build-linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Zyphra/ZONOS3-Mini
-          fetch-depth: 1
-          submodules: false
-
-      - name: Init needed submodules
-        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
-
-      - name: Rust toolchain (gnu host)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install build deps
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake
-
-      # GGML_NATIVE=OFF：生成可移植的 x86-64(AVX2) 代码，避免在老 CPU 上 SIGILL
-      - name: Configure
-        working-directory: servers/ggml
-        run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_NATIVE=OFF
-
-      - name: Build
-        working-directory: servers/ggml
-        run: cmake --build build -j"$(nproc)"
-
-      - name: Package
-        working-directory: servers/ggml
-        run: |
-          set -e
-          mkdir -p dist
-          find build \( -name 'zonos3-server' -o -name 'zonos3-cli' \) -type f -exec cp {} dist/ \;
-          [ -f dist/zonos3-server ] || { echo "zonos3-server not built"; exit 1; }
-          chmod +x dist/zonos3-server dist/zonos3-cli || true
-          # 注意目标名：cp -r ../../studio/dist dist/ 会变成 dist/dist
-          for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
-            src="${pair%%:*}"; dst="${pair##*:}"
-            if [ -e "../../$src" ]; then cp -r "../../$src" "dist/$dst"; else echo "[WARN] missing $src"; fi
-          done
-          [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
-          tar -C dist -czf zonos3-linux-x64-cpu.tar.gz .
-          ls -lh zonos3-linux-x64-cpu.tar.gz
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: zonos3-linux-x64-cpu
-          path: servers/ggml/zonos3-linux-x64-cpu.tar.gz
-          retention-days: 90
-
-  # ------------------------------------------------------------------
-  # 高兼容版：manylinux2014 容器（glibc 2.17 基线）
-  # 覆盖 CentOS 7+ / Debian 10+ / Ubuntu 18.04+ / 统信 UOS / 麒麟
-  # 关键：静态链接 libstdc++/libgcc，避免目标机 GLIBCXX 版本过低
+  # 高兼容版：manylinux_2_28 容器（glibc 2.28 + gcc-toolset-13）
+  # 覆盖 CentOS 8/9、Rocky/Alma 8/9、Debian 10+、Ubuntu 20.04+、
+  #      统信 UOS 20、麒麟 V10、openEuler
+  # 不含 CentOS 7 / Ubuntu 18.04（glibc 2.17/2.27 太老，且 GCC<11
+  # 缺 std::to_chars 浮点重载）→ 这两类用 scripts/build-linux.sh 原生编
   # ------------------------------------------------------------------
   build-linux-legacy:
     runs-on: ubuntu-22.04
@@ -211,17 +30,18 @@ jobs:
       - name: Init needed submodules
         run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
 
-      - name: Start manylinux2014 container
+      - name: Start manylinux_2_28 container
         run: |
           docker run -d --name zbuild -w /work \
             -v "$GITHUB_WORKSPACE:/work" \
-            quay.io/pypa/manylinux2014_x86_64:latest sleep infinity
+            quay.io/pypa/manylinux_2_28_x86_64:latest sleep infinity
           docker exec zbuild bash -lc '
             sed -n 1,2p /etc/os-release
             ldd --version | sed -n 1p
             for t in git make gcc g++; do
               if command -v $t >/dev/null 2>&1; then echo "  [OK] $t"; else echo "  [MISS] $t"; fi
             done
+            ls -d /opt/rh/*toolset* 2>/dev/null || echo "  (no toolset dir)"
           '
 
       - name: Install Rust + cmake in container
@@ -240,16 +60,20 @@ jobs:
             /root/.cargo/bin/cargo --version
           '
 
-      - name: Configure & build in container (glibc 2.17 基线)
+      - name: Configure & build in container (glibc 2.28 基线)
         run: |
           docker exec zbuild bash -lc '
             set -e
             export PATH=/root/.cargo/bin:$PATH
-            DS=$(ls -d /opt/rh/devtoolset-* | sort -V | tail -1)
-            echo "devtoolset: $DS"
-            source "$DS/enable"
+            DS=$(ls -d /opt/rh/*toolset* 2>/dev/null | sort -V | tail -1) || true
+            if [ -n "$DS" ]; then source "$DS/enable"; echo "toolset: $DS"; fi
             export CC=gcc CXX=g++
-            g++ --version | sed -n 1p
+            GXX_MAJOR=$(g++ -dumpversion | cut -d. -f1)
+            echo "g++ $GXX_MAJOR"
+            if [ "$GXX_MAJOR" -lt 11 ]; then
+              echo "[X] 需要 GCC >= 11（std::to_chars 浮点重载），当前 $GXX_MAJOR"
+              exit 1
+            fi
             git --version
             cd /work/servers/ggml
             cmake -B build -DCMAKE_BUILD_TYPE=Release \
@@ -277,22 +101,23 @@ jobs:
             objdump -T dist/zonos3-server | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3 || true
             echo "== 依赖的库 =="
             ldd dist/zonos3-server || true
-            DS=$(ls -d /opt/rh/devtoolset-* | sort -V | tail -1)
-            if [ -f "$DS/root/usr/lib64/libgomp.so.1" ]; then
-              cp "$DS/root/usr/lib64/libgomp.so.1" dist/ && echo "bundled libgomp.so.1"
-            fi
+            GOMP=""
+            for p in /opt/rh/*toolset*/root/usr/lib64/libgomp.so.1 /usr/lib64/libgomp.so.1; do
+              if [ -f "$p" ]; then GOMP="$p"; break; fi
+            done
+            if [ -n "$GOMP" ]; then cp "$GOMP" dist/ && echo "bundled libgomp: $GOMP"; fi
             for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
               s=${pair%%:*}; d=${pair##*:}
               if [ -e "../../$s" ]; then cp -r "../../$s" "dist/$d"; else echo "[WARN] missing $s"; fi
             done
             [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
-            tar -C dist -czf zonos3-linux-glibc217-x64.tar.gz .
-            ls -lh zonos3-linux-glibc217-x64.tar.gz
+            tar -C dist -czf zonos3-linux-glibc228-x64.tar.gz .
+            ls -lh zonos3-linux-glibc228-x64.tar.gz
           '
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zonos3-linux-glibc217-x64
-          path: servers/ggml/zonos3-linux-glibc217-x64.tar.gz
+          name: zonos3-linux-glibc228-x64
+          path: servers/ggml/zonos3-linux-glibc228-x64.tar.gz
           retention-days: 90
