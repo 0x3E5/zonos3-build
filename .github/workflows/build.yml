@@ -203,14 +203,23 @@ jobs:
       run:
         shell: bash
     steps:
+      # 注意：GH 的 bash 带 -o pipefail，`xxx | head -1` 会让 head 提前关管道
+      # 触发 SIGPIPE（exit 141）。这里统一用 sed/awk 读完整流，不用 head。
       - name: Show toolchain
         run: |
-          cat /etc/os-release | head -2
-          ldd --version | head -1
-          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
-          echo "devtoolset: $DS"
-          [ -n "$DS" ] && source "$DS/enable" && g++ --version | head -1
-          command -v cmake && cmake --version | head -1 || echo "no cmake"
+          sed -n '1,2p' /etc/os-release
+          ldd --version | sed -n '1p'
+          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1 || true)
+          echo "devtoolset: ${DS:-none}"
+          if [ -n "$DS" ]; then
+            source "$DS/enable"
+            g++ --version | sed -n '1p'
+          fi
+          if command -v cmake >/dev/null 2>&1; then
+            cmake --version | sed -n '1p'
+          else
+            echo "no cmake"
+          fi
 
       - uses: actions/checkout@v4
         with:
@@ -227,12 +236,12 @@ jobs:
       - name: Ensure cmake
         run: |
           if ! command -v cmake >/dev/null 2>&1; then
-            PY=$(ls -d /opt/python/cp311-cp311/bin 2>/dev/null | head -1)
-            [ -n "$PY" ] || PY=$(ls -d /opt/python/cp39-cp39/bin | head -1)
+            PY=$(ls -d /opt/python/cp311-cp311/bin 2>/dev/null | sed -n '1p')
+            [ -n "$PY" ] || PY=$(ls -d /opt/python/cp39-cp39/bin | sed -n '1p')
             "$PY/pip" install -q cmake
             ln -sf "$PY/cmake" /usr/local/bin/cmake
           fi
-          cmake --version | head -1
+          cmake --version | sed -n '1p'
 
       - name: Configure & build (static libstdc++, glibc 2.17)
         working-directory: servers/ggml
@@ -252,7 +261,7 @@ jobs:
         working-directory: servers/ggml
         run: |
           set -e
-          BIN=$(find build -type f -name zonos3-server | head -1)
+          BIN=$(find build -type f -name zonos3-server -print -quit)
           echo "== 依赖的 GLIBC 版本 =="
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
           echo "== 依赖的库 =="
@@ -263,9 +272,9 @@ jobs:
         run: |
           set -e
           mkdir -p dist
-          BIN=$(find build -type f -name zonos3-server | head -1)
+          BIN=$(find build -type f -name zonos3-server -print -quit)
           cp "$BIN" dist/zonos3-server
-          CLI=$(find build -type f -name zonos3-cli | head -1); [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli
+          CLI=$(find build -type f -name zonos3-cli -print -quit); [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli
           chmod +x dist/zonos3-server dist/zonos3-cli 2>/dev/null || true
           # 把 devtoolset 的 libgomp 一起打包（OpenMP 用），配合 rpath=$ORIGIN
           DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
