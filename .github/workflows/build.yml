@@ -198,29 +198,10 @@ jobs:
   # ------------------------------------------------------------------
   build-linux-legacy:
     runs-on: ubuntu-22.04
-    container: quay.io/pypa/manylinux2014_x86_64:latest
-    defaults:
-      run:
-        shell: bash
     steps:
-      # 注意：GH 的 bash 带 -o pipefail，`xxx | head -1` 会让 head 提前关管道
-      # 触发 SIGPIPE（exit 141）。这里统一用 sed/awk 读完整流，不用 head。
-      - name: Show toolchain
-        run: |
-          sed -n '1,2p' /etc/os-release
-          ldd --version | sed -n '1p'
-          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1 || true)
-          echo "devtoolset: ${DS:-none}"
-          if [ -n "$DS" ]; then
-            source "$DS/enable"
-            g++ --version | sed -n '1p'
-          fi
-          if command -v cmake >/dev/null 2>&1; then
-            cmake --version | sed -n '1p'
-          else
-            echo "no cmake"
-          fi
-
+      # 不能在 job 上写 container: —— GH 会把 runner 的 Node 24 注入容器去跑 JS action，
+      # 而 manylinux2014（glibc 2.17）跑不了 Node 24（需 GLIBC 2.28+/GLIBCXX 3.4.21）。
+      # 所以：checkout / upload 留宿主机，编译用 docker exec 进容器。
       - uses: actions/checkout@v4
         with:
           repository: Zyphra/ZONOS3-Mini
@@ -230,65 +211,84 @@ jobs:
       - name: Init needed submodules
         run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
 
-      - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Ensure cmake
+      - name: Start manylinux2014 container
         run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            PY=$(ls -d /opt/python/cp311-cp311/bin 2>/dev/null | sed -n '1p')
-            [ -n "$PY" ] || PY=$(ls -d /opt/python/cp39-cp39/bin | sed -n '1p')
-            "$PY/pip" install -q cmake
-            ln -sf "$PY/cmake" /usr/local/bin/cmake
-          fi
-          cmake --version | sed -n '1p'
+          docker run -d --name zbuild -w /work \
+            -v "$GITHUB_WORKSPACE:/work" \
+            quay.io/pypa/manylinux2014_x86_64:latest sleep infinity
+          docker exec zbuild bash -lc '
+            sed -n 1,2p /etc/os-release
+            ldd --version | sed -n 1p
+            for t in git make gcc g++; do
+              if command -v $t >/dev/null 2>&1; then echo "  [OK] $t"; else echo "  [MISS] $t"; fi
+            done
+          '
 
-      - name: Configure & build (static libstdc++, glibc 2.17)
-        working-directory: servers/ggml
+      - name: Install Rust + cmake in container
         run: |
-          set -e
-          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
-          [ -n "$DS" ] && source "$DS/enable"
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_NATIVE=OFF \
-            -DCMAKE_C_COMPILER=gcc \
-            -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc -Wl,-rpath,$ORIGIN'
-          cmake --build build -j"$(nproc)"
+          docker exec zbuild bash -lc '
+            set -e
+            if ! command -v cmake >/dev/null 2>&1; then
+              PY=$(ls -d /opt/python/cp39-cp39/bin 2>/dev/null | sed -n 1p)
+              [ -n "$PY" ] || PY=$(ls -d /opt/python/cp311-cp311/bin | sed -n 1p)
+              "$PY/pip" install -q cmake
+              ln -sf "$PY/cmake" /usr/local/bin/cmake
+            fi
+            cmake --version | sed -n 1p
+            export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            /root/.cargo/bin/cargo --version
+          '
 
-      - name: Check glibc requirement
-        working-directory: servers/ggml
+      - name: Configure & build in container (glibc 2.17 基线)
         run: |
-          set -e
-          BIN=$(find build -type f -name zonos3-server -print -quit)
-          echo "== 依赖的 GLIBC 版本 =="
-          objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
-          echo "== 依赖的库 =="
-          ldd "$BIN" || true
+          docker exec zbuild bash -lc '
+            set -e
+            export PATH=/root/.cargo/bin:$PATH
+            DS=$(ls -d /opt/rh/devtoolset-* | sort -V | tail -1)
+            echo "devtoolset: $DS"
+            source "$DS/enable"
+            export CC=gcc CXX=g++
+            g++ --version | sed -n 1p
+            git --version
+            cd /work/servers/ggml
+            cmake -B build -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DGGML_NATIVE=OFF \
+              -DCMAKE_C_COMPILER=gcc \
+              -DCMAKE_CXX_COMPILER=g++ \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc -Wl,-rpath,\$ORIGIN"
+            cmake --build build -j"$(nproc)"
+          '
 
-      - name: Package
-        working-directory: servers/ggml
+      - name: Package in container
         run: |
-          set -e
-          mkdir -p dist
-          BIN=$(find build -type f -name zonos3-server -print -quit)
-          cp "$BIN" dist/zonos3-server
-          CLI=$(find build -type f -name zonos3-cli -print -quit); [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli
-          chmod +x dist/zonos3-server dist/zonos3-cli 2>/dev/null || true
-          # 把 devtoolset 的 libgomp 一起打包（OpenMP 用），配合 rpath=$ORIGIN
-          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
-          if [ -n "$DS" ] && [ -f "$DS/root/usr/lib64/libgomp.so.1" ]; then
-            cp "$DS/root/usr/lib64/libgomp.so.1" dist/
-            echo "bundled libgomp.so.1"
-          fi
-          for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
-            s="${pair%%:*}"; d="${pair##*:}"
-            [ -e "../../$s" ] && cp -r "../../$s" "dist/$d" || echo "[WARN] missing $s"
-          done
-          [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
-          tar -C dist -czf zonos3-linux-glibc217-x64.tar.gz .
-          ls -lh zonos3-linux-glibc217-x64.tar.gz
+          docker exec zbuild bash -lc '
+            set -e
+            cd /work/servers/ggml
+            mkdir -p dist
+            BIN=$(find build -type f -name zonos3-server -print -quit)
+            [ -n "$BIN" ] || { echo "no zonos3-server built"; exit 1; }
+            cp "$BIN" dist/zonos3-server
+            CLI=$(find build -type f -name zonos3-cli -print -quit) || true
+            [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli || true
+            chmod +x dist/zonos3-server dist/zonos3-cli 2>/dev/null || true
+            echo "== 依赖的 GLIBC 版本 =="
+            objdump -T dist/zonos3-server | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3 || true
+            echo "== 依赖的库 =="
+            ldd dist/zonos3-server || true
+            DS=$(ls -d /opt/rh/devtoolset-* | sort -V | tail -1)
+            if [ -f "$DS/root/usr/lib64/libgomp.so.1" ]; then
+              cp "$DS/root/usr/lib64/libgomp.so.1" dist/ && echo "bundled libgomp.so.1"
+            fi
+            for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
+              s=${pair%%:*}; d=${pair##*:}
+              if [ -e "../../$s" ]; then cp -r "../../$s" "dist/$d"; else echo "[WARN] missing $s"; fi
+            done
+            [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
+            tar -C dist -czf zonos3-linux-glibc217-x64.tar.gz .
+            ls -lh zonos3-linux-glibc217-x64.tar.gz
+          '
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
