@@ -133,3 +133,157 @@ jobs:
           name: zonos3-windows-x64-cpu
           path: servers/ggml/zonos3-windows-x64-cpu.zip
           retention-days: 90
+
+  # ------------------------------------------------------------------
+  # Linux 版：与 Windows 并行编译，产出 tar.gz
+  # ------------------------------------------------------------------
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Zyphra/ZONOS3-Mini
+          fetch-depth: 1
+          submodules: false
+
+      - name: Init needed submodules
+        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
+
+      - name: Rust toolchain (gnu host)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake
+
+      # GGML_NATIVE=OFF：生成可移植的 x86-64(AVX2) 代码，避免在老 CPU 上 SIGILL
+      - name: Configure
+        working-directory: servers/ggml
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF
+
+      - name: Build
+        working-directory: servers/ggml
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Package
+        working-directory: servers/ggml
+        run: |
+          set -e
+          mkdir -p dist
+          find build \( -name 'zonos3-server' -o -name 'zonos3-cli' \) -type f -exec cp {} dist/ \;
+          [ -f dist/zonos3-server ] || { echo "zonos3-server not built"; exit 1; }
+          chmod +x dist/zonos3-server dist/zonos3-cli || true
+          # 注意目标名：cp -r ../../studio/dist dist/ 会变成 dist/dist
+          for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
+            src="${pair%%:*}"; dst="${pair##*:}"
+            if [ -e "../../$src" ]; then cp -r "../../$src" "dist/$dst"; else echo "[WARN] missing $src"; fi
+          done
+          [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
+          tar -C dist -czf zonos3-linux-x64-cpu.tar.gz .
+          ls -lh zonos3-linux-x64-cpu.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zonos3-linux-x64-cpu
+          path: servers/ggml/zonos3-linux-x64-cpu.tar.gz
+          retention-days: 90
+
+  # ------------------------------------------------------------------
+  # 高兼容版：manylinux2014 容器（glibc 2.17 基线）
+  # 覆盖 CentOS 7+ / Debian 10+ / Ubuntu 18.04+ / 统信 UOS / 麒麟
+  # 关键：静态链接 libstdc++/libgcc，避免目标机 GLIBCXX 版本过低
+  # ------------------------------------------------------------------
+  build-linux-legacy:
+    runs-on: ubuntu-22.04
+    container: quay.io/pypa/manylinux2014_x86_64:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Show toolchain
+        run: |
+          cat /etc/os-release | head -2
+          ldd --version | head -1
+          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
+          echo "devtoolset: $DS"
+          [ -n "$DS" ] && source "$DS/enable" && g++ --version | head -1
+          command -v cmake && cmake --version | head -1 || echo "no cmake"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Zyphra/ZONOS3-Mini
+          fetch-depth: 1
+          submodules: false
+
+      - name: Init needed submodules
+        run: git submodule update --init --depth 1 servers/ggml/ggml third_party/zyphra-textnorm
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure cmake
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            PY=$(ls -d /opt/python/cp311-cp311/bin 2>/dev/null | head -1)
+            [ -n "$PY" ] || PY=$(ls -d /opt/python/cp39-cp39/bin | head -1)
+            "$PY/pip" install -q cmake
+            ln -sf "$PY/cmake" /usr/local/bin/cmake
+          fi
+          cmake --version | head -1
+
+      - name: Configure & build (static libstdc++, glibc 2.17)
+        working-directory: servers/ggml
+        run: |
+          set -e
+          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
+          [ -n "$DS" ] && source "$DS/enable"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc -Wl,-rpath,$ORIGIN'
+          cmake --build build -j"$(nproc)"
+
+      - name: Check glibc requirement
+        working-directory: servers/ggml
+        run: |
+          set -e
+          BIN=$(find build -type f -name zonos3-server | head -1)
+          echo "== 依赖的 GLIBC 版本 =="
+          objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
+          echo "== 依赖的库 =="
+          ldd "$BIN" || true
+
+      - name: Package
+        working-directory: servers/ggml
+        run: |
+          set -e
+          mkdir -p dist
+          BIN=$(find build -type f -name zonos3-server | head -1)
+          cp "$BIN" dist/zonos3-server
+          CLI=$(find build -type f -name zonos3-cli | head -1); [ -n "$CLI" ] && cp "$CLI" dist/zonos3-cli
+          chmod +x dist/zonos3-server dist/zonos3-cli 2>/dev/null || true
+          # 把 devtoolset 的 libgomp 一起打包（OpenMP 用），配合 rpath=$ORIGIN
+          DS=$(ls -d /opt/rh/devtoolset-* 2>/dev/null | sort -V | tail -1)
+          if [ -n "$DS" ] && [ -f "$DS/root/usr/lib64/libgomp.so.1" ]; then
+            cp "$DS/root/usr/lib64/libgomp.so.1" dist/
+            echo "bundled libgomp.so.1"
+          fi
+          for pair in "studio/dist:studio" "assets/default_voices:default_voices" "assets/laci_heads:laci_heads"; do
+            s="${pair%%:*}"; d="${pair##*:}"
+            [ -e "../../$s" ] && cp -r "../../$s" "dist/$d" || echo "[WARN] missing $s"
+          done
+          [ -f ../../LICENSE ] && cp ../../LICENSE dist/LICENSE.txt || true
+          tar -C dist -czf zonos3-linux-glibc217-x64.tar.gz .
+          ls -lh zonos3-linux-glibc217-x64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zonos3-linux-glibc217-x64
+          path: servers/ggml/zonos3-linux-glibc217-x64.tar.gz
+          retention-days: 90
